@@ -48,6 +48,19 @@ const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 25000;
 // A room with nobody connected is kept this long before being swept.
 const EMPTY_ROOM_TTL_MS = 30 * 60000;
 
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// Rooms live only in memory, so a crash or restart wipes every room at once. Make that visible in
+// the logs, and keep an unexpected error in one timer/handler from taking the whole server down.
+process.on('uncaughtException', (e) => console.error(new Date().toISOString(), 'UNCAUGHT EXCEPTION (process kept alive):', e));
+process.on('unhandledRejection', (e) => console.error(new Date().toISOString(), 'UNHANDLED REJECTION:', e));
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    log(`${sig} received — host is stopping this process; ${rooms.size} room(s) in memory will be lost`);
+    process.exit(0);
+  });
+}
+
 function makeCode() {
   for (;;) {
     let c = '';
@@ -129,7 +142,9 @@ function removePlayer(room, id) {
   }
   if (room.players.size === 0) {
     clearTimeout(room.autoTimer);
+    clearTimeout(room.tickTimer);
     rooms.delete(room.code);
+    log(`room ${room.code} deleted: last player removed`);
   } else {
     broadcast(room);
   }
@@ -187,6 +202,7 @@ const handlers = {
       autoTimer: null,
     };
     rooms.set(room.code, room);
+    log(`room ${room.code} created (${rooms.size} active)`);
     const p = addPlayer(room, name, ws);
     room.hostId = p.id;
     welcome(ws, room, p);
@@ -300,10 +316,11 @@ wss.on('connection', (ws) => {
       send(ws, { t: 'error', msg: 'Server error.' });
     }
   });
-  ws.on('close', () => {
+  ws.on('close', (code) => {
     const ctx = ws.ctx;
     if (!ctx || ctx.player.ws !== ws) return;
     const { room, player } = ctx;
+    log(`room ${room.code}: ${player.name} disconnected (close code ${code}, ${room.phase})`);
     player.connected = false;
     player.ws = null;
     broadcast(room);
@@ -357,9 +374,10 @@ setInterval(() => {
         clearTimeout(room.autoTimer);
         clearTimeout(room.tickTimer);
         rooms.delete(code);
+        log(`room ${code} deleted: empty for over ${EMPTY_ROOM_TTL_MS / 60000} min`);
       }
     }
   }
 }, 60000).unref();
 
-server.listen(PORT, () => console.log(`Baddie Games running on http://localhost:${PORT}`));
+server.listen(PORT, () => log(`Baddie Games running on http://localhost:${PORT} (pid ${process.pid})`));

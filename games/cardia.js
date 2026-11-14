@@ -61,6 +61,11 @@ class Cardia {
     this.reset();
   }
 
+  // Called after the game is restored from a database snapshot (functions don't survive JSON).
+  rehydrate() {
+    this.rng = Math.random;
+  }
+
   // ---------- setup ----------
   reset() {
     this.sides = this.players.map((_, i) => {

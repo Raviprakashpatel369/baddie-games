@@ -33,34 +33,114 @@ function toast(msg) {
   toastTimer = setTimeout(() => $toast.classList.remove('show'), 2800);
 }
 
+// Two interchangeable transports deliver the same messages (welcome / state / error):
+//   'http' : hosted on Vercel + Supabase. Actions are POSTed to /api/rpc; a short poll doubles as the presence
+//            heartbeat; Supabase Realtime (if configured) pushes changes instantly.
+//   'ws'   : the local WebSocket server (server.js).
+let mode = null;
+let httpCfg = null;
+let pollTimer = null;
+let rtClient = null;
+let rtChannel = null;
+let rtTopic = null;
+let failStreak = 0;
+
 function send(obj) {
+  if (mode === 'http') return rpc(obj);
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
 
+function handleMsg(m) {
+  if (m.t === 'welcome') {
+    session = { code: m.code, secret: m.secret, id: m.id, name: m.name, chan: m.chan };
+    save();
+    if (m.chan) subscribe(m.chan);
+  } else if (m.t === 'state') {
+    // Poll responses and pushes can arrive out of order: never go back to an older revision.
+    if (state && m.rev != null && state.rev != null && state.room.code === m.room.code && m.rev < state.rev) return;
+    state = m;
+    render();
+  } else if (m.t === 'left') {
+    unsubscribe();
+  } else if (m.t === 'error') {
+    toast(m.msg);
+    if (m.fatal) {
+      unsubscribe();
+      session = { name: session.name };
+      save();
+      state = null;
+    }
+    if (state || m.fatal) render(); // also re-enables any buttons the UI disabled while waiting
+  }
+}
+
+// ---- http transport ----
+async function rpc(obj) {
+  const body = { ...obj };
+  if (obj.t !== 'create' && obj.t !== 'join') {
+    if (!session.code || !session.secret) return;
+    body.code = session.code;
+    body.secret = session.secret;
+  }
+  try {
+    const r = await fetch('/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await r.json();
+    failStreak = 0;
+    for (const m of data.msgs || []) handleMsg(m);
+  } catch {
+    if (++failStreak >= 2) toast('Connection problem — retrying…');
+  }
+}
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+function subscribe(chan) {
+  if (mode !== 'http' || !httpCfg.supabaseUrl || !window.supabase || rtTopic === chan) return;
+  unsubscribe();
+  rtClient = rtClient || window.supabase.createClient(httpCfg.supabaseUrl, httpCfg.supabaseAnonKey);
+  rtTopic = chan;
+  rtChannel = rtClient
+    .channel('bg-' + chan)
+    .on('broadcast', { event: 'state' }, ({ payload }) => handleMsg(payload))
+    .subscribe();
+}
+function unsubscribe() {
+  if (rtChannel && rtClient) rtClient.removeChannel(rtChannel);
+  rtChannel = null;
+  rtTopic = null;
+}
+
+function startHttp(cfg) {
+  mode = 'http';
+  httpCfg = cfg;
+  if (session.code && session.secret) rpc({ t: 'join', code: session.code, secret: session.secret });
+  else render();
+  // The poll keeps this player marked "here" and catches anything a push missed.
+  pollTimer = setInterval(() => rpc({ t: 'sync' }), cfg.pollMs || 4000);
+  if (cfg.supabaseUrl) {
+    loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js')
+      .then(() => session.chan && subscribe(session.chan))
+      .catch(() => {}); // push is optional: polling still works
+  }
+}
+
+// ---- websocket transport (local server.js) ----
 function connect() {
+  mode = 'ws';
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
   ws.onopen = () => {
     if (session.code && session.secret) send({ t: 'join', code: session.code, secret: session.secret });
     else render();
   };
-  ws.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    if (m.t === 'welcome') {
-      session = { code: m.code, secret: m.secret, id: m.id, name: m.name };
-      save();
-    } else if (m.t === 'state') {
-      state = m;
-      render();
-    } else if (m.t === 'error') {
-      toast(m.msg);
-      if (m.fatal) {
-        session = { name: session.name };
-        save();
-        state = null;
-      }
-      if (state || m.fatal) render(); // also re-enables any buttons the UI disabled while waiting
-    }
-  };
+  ws.onmessage = (e) => handleMsg(JSON.parse(e.data));
   ws.onclose = () => {
     toast('Disconnected — reconnecting…');
     clearTimeout(reconnectTimer);
@@ -68,10 +148,14 @@ function connect() {
   };
 }
 
-// Mobile browsers freeze timers and kill sockets when the tab is hidden; reconnect as soon as we're back.
+// Mobile browsers freeze timers and kill sockets when the tab is hidden; recover as soon as we're back.
 let reconnectTimer;
 function reviveConnection() {
   if (document.visibilityState === 'hidden') return;
+  if (mode === 'http') {
+    rpc({ t: 'sync' });
+    return;
+  }
   if (!ws || ws.readyState === 2 || ws.readyState === 3) {
     clearTimeout(reconnectTimer);
     connect();
@@ -79,6 +163,18 @@ function reviveConnection() {
 }
 document.addEventListener('visibilitychange', reviveConnection);
 window.addEventListener('online', reviveConnection);
+
+// Hosted (Vercel) deployments answer /api/config; the local WebSocket server doesn't.
+async function boot() {
+  try {
+    const r = await fetch('/api/config', { cache: 'no-store' });
+    if (r.ok) {
+      const cfg = await r.json();
+      if (cfg && cfg.mode === 'http') return startHttp(cfg);
+    }
+  } catch {}
+  connect();
+}
 
 function render() {
   $tag.innerHTML = state ? `Room <b>${esc(state.room.code)}</b> <button class="link" data-act="leave">Leave</button>` : '';
@@ -173,7 +269,8 @@ document.addEventListener('click', (e) => {
     // A game may warn that leaving forfeits (state.game.leaveWarning).
     const warn = state && state.room.phase === 'playing' && state.game && state.game.leaveWarning;
     if (warn && !confirm(warn)) return;
-    send({ t: 'leave' });
+    send({ t: 'leave' }); // (the http transport reads the session synchronously, before it is cleared below)
+    unsubscribe();
     session = { name: session.name };
     save();
     state = null;
@@ -183,4 +280,4 @@ document.addEventListener('click', (e) => {
   }
 });
 
-connect();
+boot();
