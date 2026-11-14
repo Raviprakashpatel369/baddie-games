@@ -41,6 +41,12 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const MAX_PLAYERS = 12;
 const AUTO_PLAY_MS = Number(process.env.AUTO_PLAY_MS) || 20000;
 const LOBBY_GRACE_MS = Number(process.env.GRACE_MS) || 30000;
+// Lobby players who drop (phone locked, app switched, brief network loss) get a much longer window
+// to come back before being removed — otherwise an idle lobby empties itself and the room vanishes.
+const LOBBY_REJOIN_MS = Number(process.env.GRACE_MS) || 5 * 60000;
+const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 25000;
+// A room with nobody connected is kept this long before being swept.
+const EMPTY_ROOM_TTL_MS = 30 * 60000;
 
 function makeCode() {
   for (;;) {
@@ -196,9 +202,11 @@ const handlers = {
       p.ws = ws;
       p.connected = true;
     } else {
+      if (m.secret && !m.name) return send(ws, { t: 'error', msg: 'You were removed from that room.', fatal: true });
       const name = cleanName(m.name);
       if (!name) return send(ws, { t: 'error', msg: 'Enter a name first.' });
-      if (room.phase !== 'lobby') return send(ws, { t: 'error', msg: 'That game is already in progress.' });
+      const spectate = room.phase !== 'lobby' && room.game && registry[room.gameKey].spectators;
+      if (room.phase !== 'lobby' && !spectate) return send(ws, { t: 'error', msg: 'That game is already in progress.' });
       if (room.players.size >= MAX_PLAYERS) return send(ws, { t: 'error', msg: 'Room is full.' });
       p = addPlayer(room, name, ws);
     }
@@ -223,10 +231,11 @@ const handlers = {
     if (players.length < def.min) {
       return send(ws, { t: 'error', msg: `${def.name} needs at least ${def.min} players.` });
     }
-    if (players.length > def.max) {
+    if (players.length > def.max && !def.spectators) {
       return send(ws, { t: 'error', msg: `${def.name} supports at most ${def.max} players.` });
     }
-    room.game = new def.Game(players.map((p) => ({ id: p.id, name: p.name })));
+    // Games that allow spectators seat the first `max` players (join order); everyone else watches.
+    room.game = new def.Game(players.slice(0, def.max).map((p) => ({ id: p.id, name: p.name })));
     room.phase = 'playing';
     broadcast(room);
   },
@@ -255,6 +264,11 @@ const handlers = {
     player.ws = null;
     if (room.phase === 'lobby') removePlayer(room, player.id);
     else {
+      const g = room.game;
+      if (g && g.forfeit) {
+        g.forfeit(player.id); // leaving a game in progress forfeits it (no-op for spectators)
+        if (!g.hasPlayer(player.id)) return removePlayer(room, player.id);
+      }
       if (room.hostId === player.id) reassignHostIfAway(room, player.id);
       broadcast(room);
     }
@@ -265,7 +279,12 @@ const wss = new WebSocketServer({ server, maxPayload: 4096 });
 
 wss.on('connection', (ws) => {
   ws.ctx = null;
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
   ws.on('message', (raw) => {
+    ws.isAlive = true;
     let m;
     try {
       m = JSON.parse(raw);
@@ -290,22 +309,56 @@ wss.on('connection', (ws) => {
     broadcast(room);
     setTimeout(() => {
       if (player.connected || room.players.get(player.id) !== player) return;
-      if (room.phase === 'lobby') removePlayer(room, player.id);
-      else reassignHostIfAway(room, player.id);
+      if (room.phase === 'lobby') {
+        // Keep their seat a while longer, but hand host to someone who is still here.
+        reassignHostIfAway(room, player.id);
+        setTimeout(() => {
+          if (!player.connected && room.phase === 'lobby' && room.players.get(player.id) === player) {
+            removePlayer(room, player.id);
+          }
+        }, Math.max(0, LOBBY_REJOIN_MS - LOBBY_GRACE_MS));
+        return;
+      }
+      const g = room.game;
+      if (g && g.forfeit) {
+        // Offline for the whole grace period: the other player wins; spectators just drop out.
+        const was = g.forfeit(player.id);
+        if (!g.hasPlayer(player.id)) return removePlayer(room, player.id);
+        if (was) broadcast(room);
+      }
+      reassignHostIfAway(room, player.id);
     }, LOBBY_GRACE_MS);
   });
 });
 
-// Drop abandoned rooms.
+// Heartbeat: ping every client so proxies/hosts don't drop idle sockets, and reap dead ones.
 setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {}
+  }
+}, HEARTBEAT_MS).unref();
+
+// Drop abandoned rooms (nobody connected for EMPTY_ROOM_TTL_MS).
+setInterval(() => {
+  const now = Date.now();
   for (const [code, room] of rooms) {
-    if (![...room.players.values()].some((p) => p.connected)) {
-      room.emptyTicks = (room.emptyTicks || 0) + 1;
-      if (room.emptyTicks > 10) {
+    if ([...room.players.values()].some((p) => p.connected)) {
+      room.emptySince = null;
+    } else {
+      room.emptySince = room.emptySince || now;
+      if (now - room.emptySince > EMPTY_ROOM_TTL_MS) {
         clearTimeout(room.autoTimer);
+        clearTimeout(room.tickTimer);
         rooms.delete(code);
       }
-    } else room.emptyTicks = 0;
+    }
   }
 }, 60000).unref();
 

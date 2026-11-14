@@ -63,9 +63,22 @@ function connect() {
   };
   ws.onclose = () => {
     toast('Disconnected — reconnecting…');
-    setTimeout(connect, 1500);
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, 1500);
   };
 }
+
+// Mobile browsers freeze timers and kill sockets when the tab is hidden; reconnect as soon as we're back.
+let reconnectTimer;
+function reviveConnection() {
+  if (document.visibilityState === 'hidden') return;
+  if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+    clearTimeout(reconnectTimer);
+    connect();
+  }
+}
+document.addEventListener('visibilitychange', reviveConnection);
+window.addEventListener('online', reviveConnection);
 
 function render() {
   $tag.innerHTML = state ? `Room <b>${esc(state.room.code)}</b> <button class="link" data-act="leave">Leave</button>` : '';
@@ -128,7 +141,7 @@ function renderLobby() {
         ${games
           .map(
             (g) => `<button class="gamebtn ${g.id === room.gameKey ? 'sel' : ''}" data-act="select" data-game="${g.id}" ${host ? '' : 'disabled'}>
-              <b>${esc(g.name)}</b><small>${g.min}–${g.max} players</small><span>${esc(g.desc)}</span></button>`
+              <b>${esc(g.name)}</b><small>${g.min === g.max ? g.min : `${g.min}–${g.max}`} players${g.spectators ? ' + spectators' : ''}</small><span>${esc(g.desc)}</span></button>`
           )
           .join('')}
       </div>
@@ -157,6 +170,9 @@ document.addEventListener('click', (e) => {
   } else if (act === 'select') send({ t: 'select', game: el.dataset.game });
   else if (act === 'start') send({ t: 'start' });
   else if (act === 'leave') {
+    // A game may warn that leaving forfeits (state.game.leaveWarning).
+    const warn = state && state.room.phase === 'playing' && state.game && state.game.leaveWarning;
+    if (warn && !confirm(warn)) return;
     send({ t: 'leave' });
     session = { name: session.name };
     save();
