@@ -44,6 +44,10 @@ let rtClient = null;
 let rtChannel = null;
 let rtTopic = null;
 let failStreak = 0;
+let sessionEpoch = 0;
+let syncInFlight = false;
+let lastSyncAt = 0;
+let lastCode = '';
 
 function send(obj) {
   if (mode === 'http') return rpc(obj);
@@ -65,6 +69,8 @@ function handleMsg(m) {
   } else if (m.t === 'error') {
     toast(m.msg);
     if (m.fatal) {
+      lastCode = m.msg === 'Room not found.' ? '' : (session.code || '');
+      sessionEpoch++;
       unsubscribe();
       session = { name: session.name };
       save();
@@ -82,13 +88,22 @@ async function rpc(obj) {
     body.code = session.code;
     body.secret = session.secret;
   }
+  const isSync = obj.t === 'sync';
+  const epoch = sessionEpoch;
+  if (isSync) {
+    syncInFlight = true;
+    lastSyncAt = Date.now();
+  }
   try {
     const r = await fetch('/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const data = await r.json();
     failStreak = 0;
+    if (epoch !== sessionEpoch) return; // ignore stale responses from a previous room/session
     for (const m of data.msgs || []) handleMsg(m);
   } catch {
-    if (++failStreak >= 2) toast('Connection problem — retrying…');
+    if (epoch === sessionEpoch && ++failStreak >= 2) toast('Connection problem — retrying…');
+  } finally {
+    if (isSync) syncInFlight = false;
   }
 }
 
@@ -118,13 +133,26 @@ function unsubscribe() {
   rtTopic = null;
 }
 
+function inviteCode() {
+  const q = new URLSearchParams(location.search).get('room');
+  return q ? q.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) : '';
+}
+
+function shouldAutoRejoin() {
+  if (!session.code || !session.secret) return false;
+  const inv = inviteCode();
+  return !inv || inv === session.code;
+}
+
 function startHttp(cfg) {
   mode = 'http';
   httpCfg = cfg;
-  if (session.code && session.secret) rpc({ t: 'join', code: session.code, secret: session.secret });
+  if (shouldAutoRejoin()) rpc({ t: 'join', code: session.code, secret: session.secret });
   else render();
   // The poll keeps this player marked "here" and catches anything a push missed.
-  pollTimer = setInterval(() => rpc({ t: 'sync' }), cfg.pollMs || 4000);
+  pollTimer = setInterval(() => {
+    if (!syncInFlight && session.code && session.secret) rpc({ t: 'sync' });
+  }, cfg.pollMs || 4000);
   if (cfg.supabaseUrl) {
     loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js')
       .then(() => session.chan && subscribe(session.chan))
@@ -137,7 +165,7 @@ function connect() {
   mode = 'ws';
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
   ws.onopen = () => {
-    if (session.code && session.secret) send({ t: 'join', code: session.code, secret: session.secret });
+    if (shouldAutoRejoin()) send({ t: 'join', code: session.code, secret: session.secret });
     else render();
   };
   ws.onmessage = (e) => handleMsg(JSON.parse(e.data));
@@ -153,7 +181,7 @@ let reconnectTimer;
 function reviveConnection() {
   if (document.visibilityState === 'hidden') return;
   if (mode === 'http') {
-    rpc({ t: 'sync' });
+    if (!syncInFlight && session.code && session.secret && Date.now() - lastSyncAt > 800) rpc({ t: 'sync' });
     return;
   }
   if (!ws || ws.readyState === 2 || ws.readyState === 3) {
@@ -163,6 +191,8 @@ function reviveConnection() {
 }
 document.addEventListener('visibilitychange', reviveConnection);
 window.addEventListener('online', reviveConnection);
+window.addEventListener('pageshow', reviveConnection);
+window.addEventListener('focus', reviveConnection);
 
 // Hosted (Vercel) deployments answer /api/config; the local WebSocket server doesn't.
 async function boot() {
@@ -204,8 +234,8 @@ function renderHome() {
         <button class="btn" data-act="join">Join</button>
       </div>
     </section>`;
-  const q = new URLSearchParams(location.search).get('room');
-  if (q) document.getElementById('code').value = q.toUpperCase().slice(0, 4);
+  const q = inviteCode() || lastCode;
+  if (q) document.getElementById('code').value = q;
 }
 
 function renderLobby() {
@@ -255,11 +285,15 @@ document.addEventListener('click', (e) => {
   const act = el.dataset.act;
   if (act === 'create') {
     const name = document.getElementById('name').value.trim();
+    sessionEpoch++;
+    lastCode = '';
     session.name = name;
     save();
     send({ t: 'create', name });
   } else if (act === 'join') {
     const name = document.getElementById('name').value.trim();
+    sessionEpoch++;
+    lastCode = '';
     session.name = name;
     save();
     send({ t: 'join', code: document.getElementById('code').value, name });
@@ -270,6 +304,8 @@ document.addEventListener('click', (e) => {
     const warn = state && state.room.phase === 'playing' && state.game && state.game.leaveWarning;
     if (warn && !confirm(warn)) return;
     send({ t: 'leave' }); // (the http transport reads the session synchronously, before it is cleared below)
+    sessionEpoch++;
+    lastCode = '';
     unsubscribe();
     session = { name: session.name };
     save();

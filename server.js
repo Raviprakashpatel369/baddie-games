@@ -43,7 +43,7 @@ const AUTO_PLAY_MS = Number(process.env.AUTO_PLAY_MS) || 20000;
 const LOBBY_GRACE_MS = Number(process.env.GRACE_MS) || 30000;
 // Lobby players who drop (phone locked, app switched, brief network loss) get a much longer window
 // to come back before being removed — otherwise an idle lobby empties itself and the room vanishes.
-const LOBBY_REJOIN_MS = Number(process.env.GRACE_MS) || 5 * 60000;
+const LOBBY_REJOIN_MS = Number(process.env.LOBBY_REJOIN_MS || process.env.GRACE_MS) || 5 * 60000;
 const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 25000;
 // A room with nobody connected is kept this long before being swept.
 const EMPTY_ROOM_TTL_MS = 30 * 60000;

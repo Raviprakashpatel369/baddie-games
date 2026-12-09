@@ -278,5 +278,34 @@ const last = (c) => c.errors[c.errors.length - 1];
     console.log('core: kittens starts through the service OK');
   }
 
+  // --- idle lobby survives past lobbyRejoinMs up to emptyTtlMs, and start/lobby don't drop briefly away players ---
+  {
+    const { clock, client, store } = setup();
+    const [a, b, c] = ['Ann', 'Bob', 'Cat'].map(client);
+    await a.call({ t: 'create', name: 'Ann' });
+    const code = a.session.code;
+    await b.call({ t: 'join', code, name: 'Bob' });
+
+    // Bob's phone pauses for 18s (> presenceMs 15s, < graceMs 30s): host starting/returning must keep Bob.
+    clock.t += 18_000;
+    await a.call({ t: 'start' });
+    assert.strictEqual(a.state.room.phase, 'playing');
+    assert.strictEqual(a.state.room.players.length, 2, 'briefly away player is not kicked on start');
+    clock.t += 18_000;
+    await a.call({ t: 'lobby' });
+    assert.strictEqual(a.state.room.phase, 'lobby');
+    assert.strictEqual(a.state.room.players.length, 2, 'briefly away player is not kicked on return to lobby');
+
+    // Both go away for 6 minutes (> lobbyRejoinMs 5m, < emptyTtlMs 30m): a bad join must not delete the room, and Cat can join.
+    clock.t += 6 * 60_000;
+    const badJoin = await c.call({ t: 'join', code, name: '   ' });
+    assert.strictEqual(badJoin[0].msg, 'Enter a name first.');
+    assert.strictEqual(store.rooms.has(code), true, 'failed join does not delete room before emptyTtlMs');
+    await c.call({ t: 'join', code, name: 'Cat' });
+    assert.ok(c.session && c.state, 'new player can join after idle lobby seats clear within emptyTtlMs');
+    assert.strictEqual(c.state.room.players.length, 1);
+    console.log('core: idle lobby survival + brief-away grace on start/lobby OK');
+  }
+
   console.log('core: ALL OK');
 })().catch((e) => { console.error(e); process.exit(1); });
