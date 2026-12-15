@@ -255,15 +255,28 @@ window.addEventListener('pageshow', reviveConnection);
 window.addEventListener('focus', reviveConnection);
 
 // Hosted (Vercel) deployments answer /api/config; the local WebSocket server doesn't.
-async function boot() {
+// Only a 404 means "this is the local WebSocket server". Any other failure (network blip, 5xx, protected
+// deployment) must NOT fall back to WebSockets — hosted Vercel has no socket server — so retry with backoff.
+async function boot(attempt = 0) {
+  let r;
   try {
-    const r = await fetch('/api/config', { cache: 'no-store' });
-    if (r.ok) {
+    r = await fetch('/api/config', { cache: 'no-store' });
+  } catch {
+    r = null;
+  }
+  if (r && r.status === 404) return connect();
+  if (r && r.ok) {
+    try {
       const cfg = await r.json();
       if (cfg && cfg.mode === 'http') return startHttp(cfg);
-    }
-  } catch {}
-  connect();
+    } catch {}
+  }
+  if (attempt === 1) toast('Connecting to server…');
+  if (attempt >= 8) {
+    renderHome();
+    return toast('Cannot reach the server — refresh to retry.');
+  }
+  setTimeout(() => boot(attempt + 1), Math.min(500 * 2 ** attempt, 5000));
 }
 
 function updateRoomTag() {
