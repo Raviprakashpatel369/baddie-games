@@ -244,6 +244,8 @@ function reviveConnection() {
     }
     return;
   }
+  // Transport not chosen yet (boot() still probing /api/config): never open a WebSocket from here.
+  if (mode !== 'ws') return;
   if (!ws || ws.readyState === 2 || ws.readyState === 3) {
     clearTimeout(reconnectTimer);
     connect();
