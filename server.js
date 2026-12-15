@@ -188,6 +188,22 @@ function welcome(ws, room, p) {
   send(ws, { t: 'welcome', code: room.code, id: p.id, secret: p.secret, name: p.name });
 }
 
+function startMatch(ws, room) {
+  const def = registry[room.gameKey];
+  for (const [id, p] of room.players) if (!p.connected) room.players.delete(id);
+  const players = [...room.players.values()];
+  if (players.length < def.min) {
+    return send(ws, { t: 'error', msg: `${def.name} needs at least ${def.min} players.` });
+  }
+  if (players.length > def.max && !def.spectators) {
+    return send(ws, { t: 'error', msg: `${def.name} supports at most ${def.max} players.` });
+  }
+  // Games that allow spectators seat the first `max` players (join order); everyone else watches.
+  room.game = new def.Game(players.slice(0, def.max).map((p) => ({ id: p.id, name: p.name })));
+  room.phase = 'playing';
+  broadcast(room);
+}
+
 const handlers = {
   create(ws, m) {
     const name = cleanName(m.name);
@@ -217,6 +233,7 @@ const handlers = {
       if (p.ws && p.ws !== ws) p.ws.close();
       p.ws = ws;
       p.connected = true;
+      p.explicitLeft = false;
     } else {
       if (m.secret && !m.name) return send(ws, { t: 'error', msg: 'You were removed from that room.', fatal: true });
       const name = cleanName(m.name);
@@ -241,18 +258,34 @@ const handlers = {
   start(ws) {
     const { room, player } = ws.ctx;
     if (player.id !== room.hostId || room.phase !== 'lobby') return;
-    const def = registry[room.gameKey];
-    for (const [id, p] of room.players) if (!p.connected) room.players.delete(id);
-    const players = [...room.players.values()];
-    if (players.length < def.min) {
-      return send(ws, { t: 'error', msg: `${def.name} needs at least ${def.min} players.` });
+    startMatch(ws, room);
+  },
+
+  rematch(ws) {
+    const { room, player } = ws.ctx;
+    if (player.id !== room.hostId || room.phase !== 'playing' || !room.game) return;
+    if (room.game.phase !== 'gameOver' && room.game.phase !== 'ended') return;
+    startMatch(ws, room);
+  },
+
+  kick(ws, m) {
+    const { room, player } = ws.ctx;
+    if (player.id !== room.hostId || room.phase !== 'lobby') return;
+    const target = m.target && room.players.get(String(m.target));
+    if (!target || target.id === player.id) return;
+    if (target.ws) {
+      target.ws.ctx = null;
+      send(target.ws, { t: 'error', msg: 'You were removed from that room.', fatal: true });
     }
-    if (players.length > def.max && !def.spectators) {
-      return send(ws, { t: 'error', msg: `${def.name} supports at most ${def.max} players.` });
-    }
-    // Games that allow spectators seat the first `max` players (join order); everyone else watches.
-    room.game = new def.Game(players.slice(0, def.max).map((p) => ({ id: p.id, name: p.name })));
-    room.phase = 'playing';
+    removePlayer(room, target.id);
+  },
+
+  host(ws, m) {
+    const { room, player } = ws.ctx;
+    if (player.id !== room.hostId) return;
+    const target = m.target && room.players.get(String(m.target));
+    if (!target || target.id === room.hostId) return;
+    room.hostId = target.id;
     broadcast(room);
   },
 
@@ -278,12 +311,20 @@ const handlers = {
     ws.ctx = null;
     player.connected = false;
     player.ws = null;
+    player.explicitLeft = true;
     if (room.phase === 'lobby') removePlayer(room, player.id);
     else {
       const g = room.game;
       if (g && g.forfeit) {
         g.forfeit(player.id); // leaving a game in progress forfeits it (no-op for spectators)
         if (!g.hasPlayer(player.id)) return removePlayer(room, player.id);
+      }
+      if ([...room.players.values()].every((p) => p.explicitLeft)) {
+        clearTimeout(room.autoTimer);
+        clearTimeout(room.tickTimer);
+        rooms.delete(room.code);
+        log(`room ${room.code} deleted: all players left`);
+        return;
       }
       if (room.hostId === player.id) reassignHostIfAway(room, player.id);
       broadcast(room);

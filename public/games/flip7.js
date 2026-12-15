@@ -1,4 +1,5 @@
 'use strict';
+window.Games = window.Games || {};
 (function () {
   const ACTION_LABEL = { freeze: '❄ Freeze', flip3: '🎴 Flip 3' };
   const STATUS_LABEL = { active: '', stayed: 'Stayed', busted: 'BUST', frozen: 'Frozen' };
@@ -73,8 +74,11 @@
     let foot;
     if (g.phase === 'gameOver') {
       const w = g.players.find((p) => p.id === g.winner);
-      foot = `<h2>🏆 ${esc(w.name)} wins!</h2>` +
-        (ctx.isHost ? '<button class="btn primary" data-f7="lobby">Back to lobby</button>' : '<p class="muted">Waiting for host…</p>');
+      foot =
+        `<h2>🏆 ${esc(w.name)} wins!</h2>` +
+        (ctx.isHost
+          ? '<button class="btn primary" data-f7="rematch">Play again</button><button class="btn" data-f7="lobby" style="width:100%;margin-top:8px">Back to lobby</button>'
+          : '<p class="muted">Waiting for host…</p>');
     } else {
       foot = '<button class="btn primary" data-f7="next">Next round</button>';
     }
@@ -122,6 +126,10 @@
           ctx.send({ type: k });
         }
         else if (k === 'target') ctx.send({ type: 'target', target: b.dataset.id });
+        else if (k === 'rematch') {
+          for (const btn of el.querySelectorAll('[data-f7]')) btn.disabled = true;
+          if (ctx.rematch) ctx.rematch();
+        }
         else if (k === 'lobby') ctx.backToLobby();
       };
     },

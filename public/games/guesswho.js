@@ -1,4 +1,5 @@
 'use strict';
+window.Games = window.Games || {};
 (function () {
   // Local-only UI state (never sent to the server until the player commits).
   let pickSel = null; // name picked but not yet locked in

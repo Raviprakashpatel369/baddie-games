@@ -1,5 +1,7 @@
 'use strict';
 // Platform shell: connection, home, lobby. Game UIs register in window.Games.
+window.Games = window.Games || {};
+
 const $app = document.getElementById('app');
 const $tag = document.getElementById('roomtag');
 const $toast = document.getElementById('toast');
@@ -26,23 +28,27 @@ function save() {
   } catch {}
 }
 
-function toast(msg) {
+function toast(msg, kind) {
   $toast.textContent = msg;
+  $toast.classList.toggle('ok', kind === 'ok');
   $toast.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $toast.classList.remove('show'), 2800);
 }
 
-// Two interchangeable transports deliver the same messages (welcome / state / error):
-//   'http' : hosted on Vercel + Supabase. Actions are POSTed to /api/rpc; a short poll doubles as the presence
-//            heartbeat; Supabase Realtime (if configured) pushes changes instantly.
+// Two interchangeable transports deliver the same messages (welcome / state / ack / error):
+//   'http' : hosted on Vercel + Supabase. Actions are POSTed to /api/rpc; a lightweight rev-aware poll
+//            doubles as the presence heartbeat without re-rendering when unchanged; Supabase Realtime
+//            (if configured) pushes changes instantly.
 //   'ws'   : the local WebSocket server (server.js).
 let mode = null;
 let httpCfg = null;
 let pollTimer = null;
+let deadlineTimer = null;
 let rtClient = null;
 let rtChannel = null;
 let rtTopic = null;
+let rtLive = false;
 let failStreak = 0;
 let sessionEpoch = 0;
 let syncInFlight = false;
@@ -54,23 +60,42 @@ function send(obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
 
+function scheduleDeadline(ms) {
+  clearTimeout(deadlineTimer);
+  deadlineTimer = null;
+  if (mode !== 'http' || ms == null || !session.code || !session.secret) return;
+  // Wake the serverless timer hook right as the timed phase (e.g. Nope window) expires.
+  const delay = Math.max(40, Math.min(30000, Number(ms) + 55));
+  deadlineTimer = setTimeout(() => {
+    deadlineTimer = null;
+    if (session.code && session.secret) rpc({ t: 'sync', rev: state ? state.rev : null });
+  }, delay);
+}
+
 function handleMsg(m) {
   if (m.t === 'welcome') {
     session = { code: m.code, secret: m.secret, id: m.id, name: m.name, chan: m.chan };
     save();
     if (m.chan) subscribe(m.chan);
+  } else if (m.t === 'ack') {
+    // Heartbeat succeeded and our displayed revision is already current: don't tear down the DOM.
+    scheduleDeadline(m.deadlineInMs);
   } else if (m.t === 'state') {
     // Poll responses and pushes can arrive out of order: never go back to an older revision.
     if (state && m.rev != null && state.rev != null && state.room.code === m.room.code && m.rev < state.rev) return;
+    const unchanged = state && m.rev != null && state.rev === m.rev && state.room.code === m.room.code;
     state = m;
-    render();
+    scheduleDeadline(m.deadlineInMs);
+    if (!unchanged) render();
   } else if (m.t === 'left') {
+    clearTimeout(deadlineTimer);
     unsubscribe();
   } else if (m.t === 'error') {
     toast(m.msg);
     if (m.fatal) {
-      lastCode = m.msg === 'Room not found.' ? '' : (session.code || '');
+      lastCode = m.msg === 'Room not found.' ? '' : session.code || '';
       sessionEpoch++;
+      clearTimeout(deadlineTimer);
       unsubscribe();
       session = { name: session.name };
       save();
@@ -91,17 +116,27 @@ async function rpc(obj) {
   const isSync = obj.t === 'sync';
   const epoch = sessionEpoch;
   if (isSync) {
+    if (syncInFlight) return;
     syncInFlight = true;
     lastSyncAt = Date.now();
   }
   try {
-    const r = await fetch('/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await fetch('/api/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
     const data = await r.json();
+    const recovered = failStreak >= 2;
     failStreak = 0;
     if (epoch !== sessionEpoch) return; // ignore stale responses from a previous room/session
+    if (recovered) updateRoomTag();
     for (const m of data.msgs || []) handleMsg(m);
   } catch {
-    if (epoch === sessionEpoch && ++failStreak >= 2) toast('Connection problem — retrying…');
+    if (epoch === sessionEpoch && ++failStreak >= 2) {
+      updateRoomTag();
+      toast('Connection problem — retrying…');
+    }
   } finally {
     if (isSync) syncInFlight = false;
   }
@@ -120,17 +155,28 @@ function loadScript(src) {
 function subscribe(chan) {
   if (mode !== 'http' || !httpCfg.supabaseUrl || !window.supabase || rtTopic === chan) return;
   unsubscribe();
-  rtClient = rtClient || window.supabase.createClient(httpCfg.supabaseUrl, httpCfg.supabaseAnonKey);
+  rtClient =
+    rtClient ||
+    window.supabase.createClient(httpCfg.supabaseUrl, httpCfg.supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
   rtTopic = chan;
   rtChannel = rtClient
     .channel('bg-' + chan)
     .on('broadcast', { event: 'state' }, ({ payload }) => handleMsg(payload))
-    .subscribe();
+    .subscribe((status) => {
+      const live = status === 'SUBSCRIBED';
+      if (live !== rtLive) {
+        rtLive = live;
+        updateRoomTag();
+      }
+    });
 }
 function unsubscribe() {
   if (rtChannel && rtClient) rtClient.removeChannel(rtChannel);
   rtChannel = null;
   rtTopic = null;
+  rtLive = false;
 }
 
 function inviteCode() {
@@ -150,11 +196,19 @@ function startHttp(cfg) {
   if (shouldAutoRejoin()) rpc({ t: 'join', code: session.code, secret: session.secret });
   else render();
   // The poll keeps this player marked "here" and catches anything a push missed.
+  const basePoll = cfg.pollMs || 4000;
   pollTimer = setInterval(() => {
-    if (!syncInFlight && session.code && session.secret) rpc({ t: 'sync' });
-  }, cfg.pollMs || 4000);
+    if (document.visibilityState === 'hidden') return;
+    if (!syncInFlight && session.code && session.secret) {
+      // When Realtime push is live, stretch background heartbeat slightly while staying well inside presenceMs (15s).
+      const interval = rtLive ? Math.max(basePoll, 5000) : basePoll;
+      if (Date.now() - lastSyncAt >= interval - 250) {
+        rpc({ t: 'sync', rev: state ? state.rev : null });
+      }
+    }
+  }, Math.min(basePoll, 2500));
   if (cfg.supabaseUrl) {
-    loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js')
+    loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js')
       .then(() => session.chan && subscribe(session.chan))
       .catch(() => {}); // push is optional: polling still works
   }
@@ -165,11 +219,15 @@ function connect() {
   mode = 'ws';
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
   ws.onopen = () => {
+    failStreak = 0;
+    updateRoomTag();
     if (shouldAutoRejoin()) send({ t: 'join', code: session.code, secret: session.secret });
     else render();
   };
   ws.onmessage = (e) => handleMsg(JSON.parse(e.data));
   ws.onclose = () => {
+    failStreak = 2;
+    updateRoomTag();
     toast('Disconnected — reconnecting…');
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connect, 1500);
@@ -181,7 +239,9 @@ let reconnectTimer;
 function reviveConnection() {
   if (document.visibilityState === 'hidden') return;
   if (mode === 'http') {
-    if (!syncInFlight && session.code && session.secret && Date.now() - lastSyncAt > 800) rpc({ t: 'sync' });
+    if (!syncInFlight && session.code && session.secret && Date.now() - lastSyncAt > 800) {
+      rpc({ t: 'sync', rev: state ? state.rev : null });
+    }
     return;
   }
   if (!ws || ws.readyState === 2 || ws.readyState === 3) {
@@ -206,8 +266,22 @@ async function boot() {
   connect();
 }
 
+function updateRoomTag() {
+  if (!state) {
+    $tag.innerHTML = '';
+    return;
+  }
+  const warn = failStreak >= 2;
+  const live = mode === 'ws' ? ws && ws.readyState === 1 : rtLive;
+  const dotCls = warn ? 'conn warn' : live ? 'conn live' : 'conn';
+  const dotTitle = warn ? 'Reconnecting…' : live ? 'Live connection' : 'Connected (synced)';
+  $tag.innerHTML = `<span class="${dotCls}" title="${dotTitle}" aria-label="${dotTitle}"></span>Room <b>${esc(
+    state.room.code
+  )}</b> <button class="link" data-act="leave">Leave</button>`;
+}
+
 function render() {
-  $tag.innerHTML = state ? `Room <b>${esc(state.room.code)}</b> <button class="link" data-act="leave">Leave</button>` : '';
+  updateRoomTag();
   if (!state) return renderHome();
   if (state.room.phase === 'lobby') return renderLobby();
   const ui = window.Games[state.game.type];
@@ -216,47 +290,65 @@ function render() {
     you,
     isHost: state.room.hostId === you,
     send: (action) => send({ t: 'act', action }),
+    rematch: () => send({ t: 'rematch' }),
     backToLobby: () => send({ t: 'lobby' }),
   });
 }
 
 function renderHome() {
-  const name = esc(session.name || '');
+  const prevName = document.getElementById('name');
+  const prevCode = document.getElementById('code');
+  const name = esc(prevName ? prevName.value : session.name || '');
+  const codeVal = esc(prevCode ? prevCode.value : inviteCode() || lastCode);
   $app.innerHTML = `
     <section class="card home">
       <label>Your name
-        <input id="name" maxlength="16" placeholder="e.g. Baddie" value="${name}">
+        <input id="name" maxlength="16" autocomplete="nickname" placeholder="e.g. Baddie" value="${name}">
       </label>
       <button class="btn primary" data-act="create">Create room</button>
       <div class="or">or join with a code</div>
       <div class="row">
-        <input id="code" maxlength="4" placeholder="ABCD" autocapitalize="characters">
+        <input id="code" maxlength="4" placeholder="ABCD" autocapitalize="characters" autocomplete="off" spellcheck="false" value="${codeVal}">
         <button class="btn" data-act="join">Join</button>
       </div>
     </section>`;
-  const q = inviteCode() || lastCode;
-  if (q) document.getElementById('code').value = q;
 }
 
 function renderLobby() {
   const { room, games, you } = state;
   const host = room.hostId === you;
-  const def = games.find((g) => g.id === room.gameKey);
+  const def = games.find((g) => g.id === room.gameKey) || games[0];
   const link = `${location.origin}/?room=${room.code}`;
+  const canShare = typeof navigator.share === 'function';
   $app.innerHTML = `
     <section class="card">
       <div class="roomcode">
         <span>Room code</span><b>${esc(room.code)}</b>
-        <button class="btn small" data-act="copy" data-link="${esc(link)}">Copy invite link</button>
+        <div class="invite-actions">
+          <button class="btn small" data-act="copy" data-link="${esc(link)}">Copy invite link</button>
+          ${canShare ? `<button class="btn small" data-act="share" data-link="${esc(link)}" data-code="${esc(room.code)}">Share</button>` : ''}
+        </div>
       </div>
-      <h3>Players (${room.players.length})</h3>
+      <h3>Players (${room.players.length}/12)</h3>
       <ul class="players">
         ${room.players
           .map(
-            (p) => `<li class="${p.connected ? '' : 'off'}">${esc(p.name)}
-              ${p.id === room.hostId ? '<span class="pill">host</span>' : ''}
-              ${p.id === you ? '<span class="pill you">you</span>' : ''}
-              ${p.connected ? '' : '<span class="pill">away</span>'}</li>`
+            (p) => `<li class="${p.connected ? '' : 'off'}">
+              <div class="pinfo">
+                <span>${esc(p.name)}</span>
+                ${p.id === room.hostId ? '<span class="pill">host</span>' : ''}
+                ${p.id === you ? '<span class="pill you">you</span>' : ''}
+                ${p.connected ? '' : '<span class="pill">away</span>'}
+              </div>
+              ${
+                host && p.id !== you
+                  ? `<div class="pacts">
+                      <button class="btn tiny" data-act="host" data-id="${esc(p.id)}" title="Make ${esc(p.name)} the host">Make host</button>
+                      <button class="btn tiny danger" data-act="kick" data-id="${esc(p.id)}" data-name="${esc(p.name)}" title="Remove ${esc(p.name)}">Kick</button>
+                    </div>`
+                  : ''
+              }
+            </li>`
           )
           .join('')}
       </ul>
@@ -279,26 +371,51 @@ function renderLobby() {
     </section>`;
 }
 
+function submitCreate() {
+  const nameEl = document.getElementById('name');
+  const name = nameEl ? nameEl.value.trim() : '';
+  sessionEpoch++;
+  lastCode = '';
+  session.name = name;
+  save();
+  send({ t: 'create', name });
+}
+
+function submitJoin() {
+  const nameEl = document.getElementById('name');
+  const codeEl = document.getElementById('code');
+  const name = nameEl ? nameEl.value.trim() : '';
+  const code = codeEl ? codeEl.value.trim() : '';
+  sessionEpoch++;
+  lastCode = '';
+  session.name = name;
+  save();
+  send({ t: 'join', code, name });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || state) return;
+  if (e.target && e.target.id === 'code') {
+    e.preventDefault();
+    submitJoin();
+  } else if (e.target && e.target.id === 'name') {
+    e.preventDefault();
+    const codeEl = document.getElementById('code');
+    if (codeEl && codeEl.value.trim()) submitJoin();
+    else submitCreate();
+  }
+});
+
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
-  if (act === 'create') {
-    const name = document.getElementById('name').value.trim();
-    sessionEpoch++;
-    lastCode = '';
-    session.name = name;
-    save();
-    send({ t: 'create', name });
-  } else if (act === 'join') {
-    const name = document.getElementById('name').value.trim();
-    sessionEpoch++;
-    lastCode = '';
-    session.name = name;
-    save();
-    send({ t: 'join', code: document.getElementById('code').value, name });
-  } else if (act === 'select') send({ t: 'select', game: el.dataset.game });
+  if (act === 'create') submitCreate();
+  else if (act === 'join') submitJoin();
+  else if (act === 'select') send({ t: 'select', game: el.dataset.game });
   else if (act === 'start') send({ t: 'start' });
+  else if (act === 'host') send({ t: 'host', target: el.dataset.id });
+  else if (act === 'kick') send({ t: 'kick', target: el.dataset.id });
   else if (act === 'leave') {
     // A game may warn that leaving forfeits (state.game.leaveWarning).
     const warn = state && state.room.phase === 'playing' && state.game && state.game.leaveWarning;
@@ -306,13 +423,21 @@ document.addEventListener('click', (e) => {
     send({ t: 'leave' }); // (the http transport reads the session synchronously, before it is cleared below)
     sessionEpoch++;
     lastCode = '';
+    clearTimeout(deadlineTimer);
     unsubscribe();
     session = { name: session.name };
     save();
     state = null;
     render();
   } else if (act === 'copy') {
-    navigator.clipboard?.writeText(el.dataset.link).then(() => toast('Invite link copied!'), () => toast(el.dataset.link));
+    navigator.clipboard?.writeText(el.dataset.link).then(
+      () => toast('Invite link copied!', 'ok'),
+      () => toast(el.dataset.link, 'ok')
+    );
+  } else if (act === 'share') {
+    navigator
+      .share?.({ title: 'Baddie Games', text: `Join my Baddie Games room (${el.dataset.code})!`, url: el.dataset.link })
+      .catch(() => {});
   }
 });
 

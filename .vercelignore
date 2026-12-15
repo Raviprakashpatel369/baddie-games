@@ -3,3 +3,5 @@ dev-http.js
 test/
 supabase/
 games/CARDIA-NOTES.md
+README.md
+.env.example

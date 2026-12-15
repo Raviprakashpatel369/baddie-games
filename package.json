@@ -1,6 +1,6 @@
 {
   "name": "baddie-games",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Room-based multiplayer party games",
   "scripts": {
     "start": "node server.js",
@@ -8,9 +8,10 @@
     "dev:http": "node dev-http.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "@vercel/functions": "4.0.1",
+    "ws": "^8.23.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }

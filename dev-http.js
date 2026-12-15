@@ -4,7 +4,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { serviceFromEnv, rpcHandler, configHandler } = require('./lib/http');
+const { serviceFromEnv, rpcHandler, configHandler, healthHandler } = require('./lib/http');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
@@ -17,13 +17,16 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const rpc = rpcHandler(serviceFromEnv());
+const svc = serviceFromEnv();
+const rpc = rpcHandler(svc);
 const config = configHandler();
+const health = healthHandler(svc);
 
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent(req.url.split('?')[0]);
   if (url === '/api/rpc') return rpc(req, res);
   if (url === '/api/config') return config(req, res);
+  if (url === '/api/health') return health(req, res);
   const rel = url === '/' ? '/index.html' : url;
   const file = path.normalize(path.join(PUBLIC, rel));
   if (!file.startsWith(PUBLIC)) return res.writeHead(403).end();

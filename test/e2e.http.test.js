@@ -25,6 +25,9 @@ async function part1() {
     const cfg = await (await fetch(`${base}/api/config`)).json();
     assert.strictEqual(cfg.mode, 'http');
     assert.strictEqual(cfg.supabaseAnonKey, null, 'no keys configured locally');
+    const health = await (await fetch(`${base}/api/health`)).json();
+    assert.strictEqual(health.ok, true);
+    assert.strictEqual(health.backend, 'memory');
     assert.ok((await fetch(`${base}/`)).ok, 'static index is served');
     assert.strictEqual((await fetch(`${base}/api/rpc`)).status, 405, 'GET is not allowed');
     const bad = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{nope' });
@@ -122,8 +125,9 @@ async function part1() {
 // ---------------------------------------------------------------- 2. Supabase store against a mock
 async function part2() {
   const rows = new Map();
+  const heartbeats = new Map();
   const broadcasts = [];
-  const seen = { auth: new Set(), apikey: new Set(), patches: 0, conflicts: 0 };
+  const seen = { auth: new Set(), apikey: new Set(), gets: 0, saves: 0, conflicts: 0 };
   const mock = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => (raw += c));
@@ -135,35 +139,78 @@ async function part2() {
       const body = raw ? JSON.parse(raw) : null;
       const eq = (k) => { const v = u.searchParams.get(k); return v && v.startsWith('eq.') ? v.slice(3) : null; };
       if (u.pathname === '/realtime/v1/api/broadcast') { broadcasts.push(...body.messages); return json(202); }
-      if (u.pathname !== '/rest/v1/rooms') return json(404, {});
-      const code = eq('code');
-      if (req.method === 'GET') { const r = rows.get(code); return json(200, r ? [{ data: r.data, version: r.version }] : []); }
-      if (req.method === 'POST') {
-        if (rows.has(body.code)) return json(409, { code: '23505' });
-        rows.set(body.code, { data: body.data, version: body.version });
-        return json(201);
+      if (u.pathname === '/rest/v1/rpc/baddie_room_create') {
+        if (rows.has(body.p_code)) return json(200, false);
+        const hb = new Map();
+        for (const p of (body.p_data && body.p_data.players) || []) {
+          if (p.lastSeen > 0) hb.set(p.id, p.lastSeen);
+        }
+        rows.set(body.p_code, { data: body.p_data, version: 1 });
+        heartbeats.set(body.p_code, hb);
+        return json(200, true);
       }
-      if (req.method === 'PATCH') {
-        seen.patches++;
-        const r = rows.get(code);
-        if (!r || String(r.version) !== eq('version')) { seen.conflicts++; return json(200, []); }
-        rows.set(code, { data: body.data, version: body.version });
-        return json(200, [{ code }]);
+      if (u.pathname === '/rest/v1/rpc/baddie_room_get') {
+        seen.gets++;
+        const r = rows.get(body.p_code);
+        if (!r) return json(200, null);
+        const hb = heartbeats.get(body.p_code) || new Map();
+        const players = (r.data && r.data.players) || [];
+        if (body.p_secret && body.p_now_ms > 0) {
+          const me = players.find((p) => p.secret === body.p_secret && p.lastSeen > 0);
+          if (me) hb.set(me.id, Math.max(hb.get(me.id) || 0, body.p_now_ms));
+        }
+        const activeHb = {};
+        for (const p of players) {
+          if (p.lastSeen > 0 && (hb.get(p.id) || 0) > 0) activeHb[p.id] = hb.get(p.id);
+        }
+        return json(200, { data: r.data, version: r.version, heartbeats: activeHb });
       }
-      if (req.method === 'DELETE') { rows.delete(code); return json(204); }
-      return json(405, {});
+      if (u.pathname === '/rest/v1/rpc/baddie_room_save') {
+        seen.saves++;
+        const r = rows.get(body.p_code);
+        if (!r || r.version !== body.p_expected_version) { seen.conflicts++; return json(200, false); }
+        rows.set(body.p_code, { data: body.p_data, version: body.p_expected_version + 1 });
+        const hb = heartbeats.get(body.p_code) || new Map();
+        const players = (body.p_data && body.p_data.players) || [];
+        const activeIds = new Set();
+        for (const p of players) {
+          if (p.lastSeen > 0) {
+            activeIds.add(p.id);
+            hb.set(p.id, Math.max(hb.get(p.id) || 0, p.lastSeen));
+          }
+        }
+        for (const pid of [...hb.keys()]) if (!activeIds.has(pid)) hb.set(pid, 0);
+        heartbeats.set(body.p_code, hb);
+        return json(200, true);
+      }
+      if (u.pathname === '/rest/v1/baddie_rooms') {
+        const code = eq('code');
+        if (req.method === 'GET') return json(200, [...rows.keys()].slice(0, 1).map((c) => ({ code: c })));
+        if (req.method === 'DELETE') {
+          if (code) { rows.delete(code); heartbeats.delete(code); }
+          return json(204);
+        }
+      }
+      return json(404, {});
     });
   });
   await new Promise((r) => mock.listen(0, r));
   const url = `http://localhost:${mock.address().port}`;
   try {
     const { store, publish } = supabase({ url, serviceKey: 'sb_secret_testkey' });
+    const h = await store.health();
+    assert.strictEqual(h.ok, true);
     const svc = createService({ store, publish });
     const mk = (name) => {
-      const c = { name, session: null, state: null, errors: [] };
+      const c = { name, session: null, state: null, errors: [], acks: 0 };
       c.call = async (m) => {
         const msgs = await svc.handle(m.t === 'create' || m.t === 'join' ? m : { code: c.session.code, secret: c.session.secret, ...m });
-        for (const x of msgs) { if (x.t === 'welcome') c.session = x; if (x.t === 'state') c.state = x; if (x.t === 'error') c.errors.push(x.msg); }
+        for (const x of msgs) {
+          if (x.t === 'welcome') c.session = x;
+          if (x.t === 'state') c.state = x;
+          if (x.t === 'ack') c.acks++;
+          if (x.t === 'error') c.errors.push(x.msg);
+        }
       };
       return c;
     };
@@ -177,6 +224,12 @@ async function part2() {
     await host.call({ t: 'sync' });
     assert.strictEqual(host.state.room.players.length, 9, 'no join was lost to a write race');
     assert.ok(seen.conflicts > 0, 'the compare-and-swap path was actually exercised');
+
+    // Rev-aware sync hits baddie_room_get ONLY (0 baddie_room_save calls!) and returns compact ack.
+    const savesBeforeSync = seen.saves;
+    await Promise.all(guests.map((g) => g.call({ t: 'sync', rev: host.state.rev })));
+    assert.strictEqual(seen.saves, savesBeforeSync, '8 concurrent heartbeat syncs trigger 0 JSONB saves');
+    assert.ok(guests.every((g) => g.acks === 1), 'rev-aware syncs return lightweight acks');
 
     // pushes: one message per other player, on their private channel, carrying only their own view
     broadcasts.length = 0;
@@ -194,7 +247,7 @@ async function part2() {
     for (const g of guests) await g.call({ t: 'leave' });
     await host.call({ t: 'leave' });
     assert.strictEqual(rows.has(code), false, 'room is deleted when the last player leaves');
-    console.log('e2e http: supabase store (CAS, conflicts, push, cleanup) OK');
+    console.log('e2e http: supabase RPC store (CAS, zero-save heartbeats, push, cleanup) OK');
   } finally {
     mock.close();
   }

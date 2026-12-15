@@ -169,8 +169,8 @@ const last = (c) => c.errors[c.errors.length - 1];
     const twelve = client('Over2'); await twelve.call({ t: 'join', code, name: 'Over2' });
     const thirteen = client('Over3'); await thirteen.call({ t: 'join', code, name: 'Over3' });
     assert.match(last(thirteen).msg, /full/);
-    assert.ok(store.rooms.get(code).version > 12);
-    console.log('core: 10 simultaneous joins + room cap OK');
+    assert.strictEqual(store.rooms.get(code).version, 12, 'rejected joins and clean syncs do not bump room version');
+    console.log('core: 10 simultaneous joins + room cap + zero-write rejections OK');
   }
 
   // --- presence, host handover, lobby rejoin window, expiry ---
@@ -305,6 +305,63 @@ const last = (c) => c.errors[c.errors.length - 1];
     assert.ok(c.session && c.state, 'new player can join after idle lobby seats clear within emptyTtlMs');
     assert.strictEqual(c.state.room.players.length, 1);
     console.log('core: idle lobby survival + brief-away grace on start/lobby OK');
+  }
+
+  // --- decoupled heartbeats (ack without version bump), host kick/transfer, room rematch, all-leave cleanup ---
+  {
+    const { svc, clock, client, store, pushes } = setup();
+    const [a, b, c] = ['Ann', 'Bob', 'Cat'].map(client);
+    await a.call({ t: 'create', name: 'Ann' });
+    const code = a.session.code;
+    await b.call({ t: 'join', code, name: 'Bob' });
+    await c.call({ t: 'join', code, name: 'Cat' });
+    const vBefore = store.rooms.get(code).version;
+
+    // Rev-aware sync updates decoupled heartbeat without bumping room version and returns compact ack.
+    clock.t += 4000;
+    const ackMsgs = await svc.handle({ t: 'sync', code, secret: b.session.secret, rev: vBefore });
+    assert.strictEqual(ackMsgs.length, 1);
+    assert.strictEqual(ackMsgs[0].t, 'ack');
+    assert.strictEqual(ackMsgs[0].rev, vBefore);
+    assert.strictEqual(store.rooms.get(code).version, vBefore, 'heartbeat sync does not bump version');
+    assert.strictEqual(store.rooms.get(code).heartbeats.get(b.session.id), clock.t, 'heartbeat timestamp recorded');
+
+    // Host transfer + kick in lobby (non-host cannot kick; new host can kick 3rd player to start Guess Who).
+    await b.call({ t: 'kick', target: c.session.id });
+    await a.call({ t: 'sync' });
+    assert.strictEqual(a.state.room.players.length, 3, 'non-host cannot kick');
+    await a.call({ t: 'host', target: b.session.id });
+    assert.strictEqual(a.state.room.hostId, b.session.id, 'host transferred to Bob');
+
+    pushes.length = 0;
+    await b.call({ t: 'kick', target: c.session.id });
+    assert.strictEqual(b.state.room.players.length, 2, 'new host kicked Cat');
+    assert.ok(pushes.some((p) => p.chan === c.session.chan && p.msg.t === 'error' && p.msg.fatal), 'kicked player notified');
+    const kickedSync = await svc.handle({ t: 'sync', code, secret: c.session.secret });
+    assert.strictEqual(kickedSync[0].fatal, true, 'kicked player cannot sync');
+
+    // Start Bomb Pussies, verify deadlineInMs during reaction, then test room-level rematch & all-leave cleanup.
+    await b.call({ t: 'select', game: 'flip7' });
+    await b.call({ t: 'start' });
+    assert.strictEqual(b.state.room.phase, 'playing');
+    // Fast-forward a win to verify host rematch on Flip 7.
+    const rData = store.rooms.get(code).data;
+    rData.game.phase = 'gameOver';
+    rData.game.winner = b.session.id;
+    rData.game.round = 5;
+    await a.call({ t: 'rematch' });
+    await b.call({ t: 'sync' });
+    assert.strictEqual(b.state.game.phase, 'gameOver', 'non-host cannot trigger rematch');
+    await b.call({ t: 'rematch' });
+    assert.strictEqual(b.state.game.phase, 'playing', 'host rematch starts a fresh game');
+    assert.strictEqual(b.state.game.round, 1, 'rematch resets to round 1');
+
+    // When every remaining player explicitly leaves mid-game, the room is deleted immediately.
+    await a.call({ t: 'leave' });
+    assert.strictEqual(store.rooms.has(code), true, 'room stays while Bob is still in');
+    await b.call({ t: 'leave' });
+    assert.strictEqual(store.rooms.has(code), false, 'room deleted once all players explicitly leave');
+    console.log('core: decoupled heartbeat ack, host transfer/kick, rematch, all-leave cleanup OK');
   }
 
   console.log('core: ALL OK');

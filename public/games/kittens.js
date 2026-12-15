@@ -1,5 +1,6 @@
 'use strict';
 // Client UI for "Bomb Pussies" (Exploding Kittens-style).
+window.Games = window.Games || {};
 (function () {
   const CARD = {
     ek: { n: 'Exploding Kitten', e: '💣' },
@@ -151,7 +152,11 @@
     const w = byId[g.winner];
     return `<div class="overlay"><div class="card"><h2>🏆 ${esc(w.name)} wins!</h2>
       <p class="muted">Last one standing${g.winner === ctx.you ? ' — that\'s you!' : ''}.</p>
-      ${ctx.isHost ? '<button class="btn primary" data-k="lobby">Back to lobby</button>' : '<p class="muted">Waiting for host…</p>'}</div></div>`;
+      ${
+        ctx.isHost
+          ? '<button class="btn primary" data-k="rematch">Play again</button><button class="btn" data-k="lobby" style="width:100%;margin-top:8px">Back to lobby</button>'
+          : '<p class="muted">Waiting for host…</p>'
+      }</div></div>`;
   }
 
   function render(el, g, ctx) {
@@ -228,6 +233,7 @@
       else if (k === 'give') { lock(); ctx.send({ type: 'give', id: ui.sel[0] }); }
       else if (k === 'ipos') { ui.insertPos = Number(b.dataset.v); again(); }
       else if (k === 'insert') { lock(); ctx.send({ type: 'insert', pos: ui.insertPos }); }
+      else if (k === 'rematch') { lock(); if (ctx.rematch) ctx.rematch(); }
       else if (k === 'lobby') ctx.backToLobby();
     };
     el.oninput = (e) => {

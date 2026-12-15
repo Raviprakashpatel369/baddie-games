@@ -1,9 +1,11 @@
 'use strict';
+window.Games = window.Games || {};
 (function () {
   // Local-only UI state (never sent until the player commits).
   let selHand = null; // card number tapped in hand, not yet played
   let info = null; // { n, uid } card shown in the info panel
   let dismissed = false; // end-of-game dialog closed to look at the table
+  let rulesOpen = false;
   let last = null;
   let lastRound = -1;
   let lastCols = -1;
@@ -282,7 +284,7 @@
                 g.canPlay && selHand !== null ? '' : 'disabled'
               }>${esc(playLabel(g))}</button></div>`
         }
-        <details class="rules"><summary>How to play</summary>
+        <details class="rules"${rulesOpen ? ' open' : ''}><summary>How to play</summary>
           <p>Both players secretly pick a card. The higher influence wins the encounter and earns a signet; the <b>loser</b> activates their card's ability. Ties give nothing.</p>
           <p>First to <b>5 signets</b> (and ahead) wins. Modifiers can flip old encounters, so signets are recounted every time. Nobody can play a card? The other player wins.</p>
           <p>Factions: Rebellion (1, 5, 9, 13), Academy (2, 6, 10, 14), Guild (3, 7, 11, 15), Dynasty (4, 8, 12, 16).</p>
@@ -307,6 +309,7 @@
   }
 
   function onClick(e) {
+    if (e.target.closest && e.target.closest('summary')) rulesOpen = !rulesOpen;
     const b = e.target.closest && e.target.closest('[data-dc]');
     if (!b || b.disabled || !last) return;
     const { el, g, ctx } = last;
